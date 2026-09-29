@@ -1,0 +1,7 @@
+# zz9 update semantics
+
+This course follows the real src/services/caseService.ts updateCase method, the nullable columns in prisma/schema.prisma, and the accepted input in src/lib/validation/caseSchemas.ts. The bounded correction preserves a user’s ability to clear requesterEmail and sourceSystem. The schema accepts an empty string for both fields, but the old service converted empty strings to undefined; Prisma treats undefined as omitted, so the old value remained stored. The corrected mapping distinguishes omitted from intentionally empty and sends null for a clear.
+
+The production-source runtime is tests/runtime-case-clearable-fields.test.mjs, with TAP evidence at evidence/crud-b08-astra-runtime.log. It tests null clearing, omitted partial fields, and scoped lookup refusal. Explicit database adapters and real authorization helpers establish service ordering and update payload shape, not Prisma SQL or HTTP behavior. Work through the source map, then compare the before and after payload in the worked chapter. The intended audience is a maintainer reasoning about tri-state PATCH semantics and CRUD boundaries.
+
+Source links: [case service](../src/services/caseService.ts), [schema](../prisma/schema.prisma), [runtime test](../tests/runtime-case-clearable-fields.test.mjs), and [snapshot](snapshots/src-services-caseService.ts.before). These links keep the lesson anchored to reviewable files.
