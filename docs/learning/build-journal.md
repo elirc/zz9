@@ -152,3 +152,38 @@ Reviewer focus:
 - `src/services/caseService.test.ts`: verify the team scope is passed into the repository call, not applied only in the UI.
 - `docs/learning/flow-traces.md`: verify every trace names actual files and real function calls.
 Stronger-reviewer flag: A junior reviewer may see “tests exist” and not ask whether they cover the highest-risk security and workflow edges.
+
+## Reconciling the journal with the code in this clone
+
+The stages above record intent. This section records what a reviewer finds when checking each claim against the committed code. Line numbers refer to this clone.
+
+### Stage 4 and Slice 1: separate permissions from scope
+
+Implemented as described (`src/lib/auth/permissions.ts:29-88`, `src/lib/auth/authorize.ts:42-58`), and `buildCaseAccessWhere` does fail closed for a team-scoped user without a team (`:49-52`), which is exactly the Slice 1 reviewer focus. What the slice did not anticipate is the *merge* problem: two callers spread client filters after the scope (`src/services/caseService.ts:96-100`, `src/services/reportService.ts:19-22`), so the client can replace it. Slice 3's reviewer focus ("verify client-supplied filters are additive to auth scope") would have caught `reportService` if it had been checked against the spread order rather than the comment.
+
+### Stage 6: workflow edges get their own endpoint
+
+True for user-initiated transitions (`src/app/api/cases/[caseId]/transition/route.ts`, `caseService.ts:394-456`). The escalation sweep is a second writer of `Case.status` that does not go through the edge table (`src/services/escalationService.ts:44-48`). The journal's "workflow edges deserve stronger validation" applies to it too.
+
+### Stage 6 and Slice 3: escalation batch workflow
+
+Per-deadline transactions are in place (`escalationService.ts:31`). Two things the journal does not record: there is no way to acknowledge or resolve an escalation (no route writes `EscalationStatus`), and `transitionCase` refuses `CLOSED` while any escalation is unresolved (`caseService.ts:416-422`). Together they make every swept case permanently unclosable.
+
+### Stage 7 and Slice 4: thin frontend
+
+The frontend is thin as intended, and `useCaseDetail` invalidates both list and detail keys (`src/hooks/useCaseDetail.ts:40-43`), the Slice 4 reviewer focus. The slice missed that `CaseDetailView` renders none of its four mutation errors (`src/components/cases/CaseDetailView.tsx` only reads `caseDetail.error`, `:52-55`), so server-side rejections are invisible to the user.
+
+### Stage 8 and Slice 5: focused tests
+
+The four Vitest files exist and target the risks listed. A fifth test file, `tests/runtime-case-clearable-fields.test.mjs`, is not mentioned in the journal; it covers the clearable-fields behavior in `updateCase` (`caseService.ts:232-233`), but `vitest.config.ts:9` only includes `src/**`, so `npm test` does not run it.
+
+### Unrecorded decisions worth adding
+
+- **Opaque sessions instead of JWTs.** The code stores a SHA-256 hash of a random token (`src/lib/auth/session.ts:19-25`, `src/repositories/sessionRepository.ts:14-42`). That enables server-side logout, which the journal's Stage 4 does not mention as a reason.
+- **404 for out-of-scope reads.** `getCaseForActor` returns "not found or outside your visibility scope" (`caseService.ts:65-74`) instead of 403, which hides case existence from other teams.
+
+## Exercises
+
+1. **Goal:** write the missing decision record. **Check:** add a "Major Decision — Session storage" block in the format above, with three options (signed JWT cookie, opaque token + hashed DB row, third-party auth), the choice, and what junior/mid/senior engineers notice.
+2. **Goal:** add the missing slice. **Check:** write a "Slice 6 — Escalation lifecycle" block listing the novel-logic files you would add (route, schema, service function), the reviewer focus (permission `escalation:manage`, allowed status edges, audit action) and one thing a junior reviewer might miss (closing a case must re-check escalations inside the same transaction).
+3. **Goal:** test the journal against the code. **Check:** for each of the five slices, write one sentence stating whether its "Reviewer focus" items hold in the current code, citing a file and line for each.

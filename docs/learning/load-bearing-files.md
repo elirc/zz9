@@ -1,57 +1,82 @@
 # Load-Bearing Files
 
+The files where a small mistake has the largest blast radius. Each entry: what it does, callers, callees, what breaks if it is wrong, what a junior would likely miswrite, and one weakness already present in this clone.
+
 ## src/services/caseService.ts
-- What it does: Owns permissions, scope-aware reads, child-record writes, state transitions, and audit logging for cases.
-- What calls it: `src/app/api/cases/route.ts`, `src/app/api/cases/[caseId]/route.ts`, `src/app/api/cases/[caseId]/notes/route.ts`, `src/app/api/cases/[caseId]/deadlines/route.ts`, `src/app/api/cases/[caseId]/attachments/route.ts`, `src/app/api/cases/[caseId]/transition/route.ts`.
+- What it does: permissions, scoped reads, child-record writes, state transitions and audit logging for cases (`:113-456`).
+- What calls it: `src/app/api/cases/route.ts`, `src/app/api/cases/[caseId]/route.ts`, and the `notes`, `deadlines`, `attachments`, `transition` sub-routes.
 - What it calls: `src/lib/auth/authorize.ts`, `src/lib/workflow/caseWorkflow.ts`, `src/repositories/caseRepository.ts`, `src/repositories/auditLogRepository.ts`, `src/repositories/userRepository.ts`, `src/lib/db.ts`.
-- What would break or become insecure if this file were wrong: Team scoping, restricted-note visibility, and workflow integrity would all fail at once.
-- What a junior engineer would likely miswrite here: Putting audit logging after the transaction or forgetting to scope the initial case lookup before mutation.
+- What breaks if it is wrong: team scoping, restricted-note visibility and workflow integrity fail together.
+- What a junior would likely miswrite: audit logging after the transaction, or mutating before the scoped lookup.
+- Weakness present today: client `owningTeamId` replaces the access scope in `buildCaseListWhere` (`:96-100`); restricted escalation comments are copied into audit metadata (`:439`); changing a case's team without reassigning leaves a foreign-team assignee (`:215`, `:223`).
 
 ## src/lib/auth/authorize.ts
-- What it does: Turns role policy into runtime permission checks and case visibility filters.
-- What calls it: `src/services/caseService.ts`, `src/services/reportService.ts`, `src/services/escalationService.ts`.
+- What it does: runtime permission checks and the case visibility filter (`:32-62`).
+- What calls it: `caseService.ts`, `reportService.ts`, `escalationService.ts`, `referenceDataService.ts`.
 - What it calls: `src/lib/auth/permissions.ts`.
-- What would break or become insecure if this file were wrong: The application could leak cross-team cases or allow the wrong roles to mutate data.
-- What a junior engineer would likely miswrite here: Returning an empty scope object when `teamId` is missing.
+- What breaks if it is wrong: cross-team reads or wrong-role writes everywhere at once.
+- What a junior would likely miswrite: returning `{}` when a team-scoped user has no `teamId`. This file correctly throws instead (`:49-52`).
+- Weakness present today: none inside the file. The risk is in how callers merge its result (see `caseService.ts:96-100`, `reportService.ts:19-22`); a helper like `scopedWhere(actor, filters)` that always applies the scope last would remove that footgun.
 
 ## src/lib/middleware/withAuth.ts
-- What it does: Gates protected routes behind session verification.
-- What calls it: Protected API routes under `src/app/api/**/route.ts`.
+- What it does: gates 10 of 13 route files behind a session (`:32-43`).
+- What calls it: every case, reference-data, report and admin route.
 - What it calls: `src/lib/auth/session.ts`, `src/lib/http/responses.ts`.
-- What would break or become insecure if this file were wrong: One auth bug here would affect every API route that depends on it.
-- What a junior engineer would likely miswrite here: Letting route code run before the auth failure returns.
+- What breaks if it is wrong: every protected endpoint at once.
+- What a junior would likely miswrite: letting the handler run before the null check.
+- Weakness present today: the actor is resolved from `next/headers` cookies, not from the `request` argument, so the wrapper cannot be exercised with a hand-built `NextRequest` carrying a cookie; tests must mock `@/lib/auth/session` instead (as `src/app/api/admin/escalation-sweeps/route.test.ts:6-8` does).
+
+## src/lib/auth/session.ts and src/repositories/sessionRepository.ts
+- What they do: token generation and hashing, cookie management, session lookup with expiry check, deletion on logout.
+- What calls them: `withAuth.ts`, `authService.ts`, the logout and session routes.
+- What they call: `node:crypto`, `next/headers`, Prisma.
+- What breaks if wrong: account takeover or sessions that never end.
+- What a junior would likely miswrite: storing the raw token, or trusting a cookie without an expiry check.
+- Weakness present today: expired rows are ignored but never deleted (`sessionRepository.ts:30-32`); there is no way to revoke all of a user's sessions.
 
 ## src/repositories/caseRepository.ts
-- What it does: Encapsulates all Prisma case queries and write helpers.
-- What calls it: `src/services/caseService.ts`, `src/services/escalationService.ts`.
+- What it does: all Prisma case queries and write helpers (`:15-306`).
+- What calls it: `caseService.ts`, `escalationService.ts`.
 - What it calls: `src/lib/db.ts`.
-- What would break or become insecure if this file were wrong: Includes could drift, transaction writes could become inconsistent, and scope assumptions could be bypassed.
-- What a junior engineer would likely miswrite here: Repeating include graphs in each service instead of keeping one authoritative query shape.
+- What breaks if it is wrong: include graphs drift, writes become inconsistent, or scope assumptions are bypassed.
+- What a junior would likely miswrite: duplicating include graphs in services.
+- Weakness present today: `updateCaseRecord` matches on `id` only (`:199-207`), so correctness depends entirely on the service having loaded the case through the scope first; `listCases` and the detail include have no pagination.
 
 ## src/lib/workflow/caseWorkflow.ts
-- What it does: Declares allowed status edges for case transitions.
-- What calls it: `transitionCase()` in `src/services/caseService.ts`.
-- What it calls: No downstream modules.
-- What would break or become insecure if this file were wrong: Cases could jump into states that skip required work, corrupting audit trails and ops reporting.
-- What a junior engineer would likely miswrite here: Validating the next status in isolation without using the current status.
+- What it does: allowed status edges and the 422 error (`:13-40`).
+- What calls it: `transitionCase()` only (`caseService.ts:406`).
+- What it calls: nothing.
+- What breaks if it is wrong: cases skip required states; audits and reports lie.
+- What a junior would likely miswrite: validating the target status without the current one.
+- Weakness present today: the table is not consulted by the escalation sweep, which is the other writer of `Case.status`.
 
 ## src/services/escalationService.ts
-- What it does: Runs the overdue-deadline sweep and creates escalations plus audit records.
-- What calls it: `src/app/api/admin/escalation-sweeps/route.ts`.
-- What it calls: `src/lib/auth/authorize.ts`, `src/repositories/caseRepository.ts`, `src/repositories/auditLogRepository.ts`, `src/lib/db.ts`.
-- What would break or become insecure if this file were wrong: Batch operations could create duplicate escalations, leave deadline state half-updated, or run for unauthorized roles.
-- What a junior engineer would likely miswrite here: One giant transaction for the whole sweep or no transaction at all.
+- What it does: the overdue-deadline sweep (`:23-71`).
+- What calls it: `src/app/api/admin/escalation-sweeps/route.ts:18`.
+- What it calls: `authorize.ts`, `caseRepository.ts`, `auditLogRepository.ts`, `db.ts`.
+- What breaks if it is wrong: duplicate escalations, half-updated deadlines, or unauthorized batch writes.
+- What a junior would likely miswrite: one giant transaction, or none.
+- Weakness present today: no per-item error handling; direct `ESCALATED` writes from any non-terminal state; escalations it creates can never be resolved through the API.
 
 ## src/services/reportService.ts
-- What it does: Applies auth-aware scoping to queue summary reporting.
-- What calls it: `src/app/api/reports/queue-summary/route.ts`.
-- What it calls: `src/lib/auth/authorize.ts`, `src/repositories/reportRepository.ts`.
-- What would break or become insecure if this file were wrong: Aggregate endpoints could bypass the same visibility limits as CRUD endpoints.
-- What a junior engineer would likely miswrite here: Replacing auth scope with user-selected team filters.
+- What it does: scoped queue summary (`:14-23`).
+- What calls it: `src/app/api/reports/queue-summary/route.ts:24`.
+- What it calls: `authorize.ts`, `src/repositories/reportRepository.ts`.
+- What breaks if it is wrong: aggregates bypass row-level limits.
+- What a junior would likely miswrite: replacing auth scope with a user-selected team filter.
+- Weakness present today: exactly that mistake, at `:19-22`, under a comment that says the opposite (`:18`).
 
 ## prisma/schema.prisma
-- What it does: Defines the persistent domain shape, enums, and relationships.
-- What calls it: Prisma client generation and every repository via `src/lib/db.ts`.
-- What it calls: No application code; it defines the DB contract.
-- What would break or become insecure if this file were wrong: Ownership, workflow state, and audit relationships would become ambiguous or unenforceable.
-- What a junior engineer would likely miswrite here: Omitting ownership columns like `owningTeamId` and trying to recover access control entirely in application code later.
+- What it does: domain shape, enums, relations (`:1-208`).
+- What calls it: Prisma generation and every repository via `src/lib/db.ts`.
+- What it calls: nothing.
+- What breaks if it is wrong: ownership, workflow state and audit relationships become ambiguous.
+- What a junior would likely miswrite: omitting `owningTeamId` and recovering access control in code later.
+- Weakness present today: `AuditLog` is indexed only on `[caseId, createdAt]` (`:207`), so an "everything user X did" query has no supporting index. (The sweep's candidate query is served by `Deadline @@index([status, dueAt])`, `:171`.)
+
+## Exercises
+
+1. **Goal:** rank by blast radius. **Check:** order the nine entries by number of routes affected. `withAuth.ts` (10 route files) and `session.ts` (all of those plus three auth routes) should lead; `reportService.ts` (1 route) should trail.
+2. **Goal:** add the safe-merge helper. **Check:** implement `scopedCaseWhere(actor, filters)` in `authorize.ts` that spreads filters first and scope last; replace both unsafe merges with it; the scope test with a foreign `owningTeamId` must pass.
+3. **Goal:** add a session purge. **Check:** in `findSessionByToken`, delete the row when it is expired, or add a periodic `deleteMany({ where: { expiresAt: { lt: new Date() } } })`; after an expired-cookie request, the row count for that user drops by one.
+</content>
